@@ -1,0 +1,3 @@
+# Costmap diagnosis (L11): the two pilot_v5 runs whose docking from the Bathroom timed out. Columns: home social seed
+guest_flat false 1
+guest_flat false 3
