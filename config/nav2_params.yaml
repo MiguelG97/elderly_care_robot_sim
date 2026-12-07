@@ -30,6 +30,9 @@ bt_navigator:
 controller_server:
   ros__parameters:
     enable_stamped_cmd_vel: false
+    # Jazzy's default is "odom", which TIAGo does not publish: the robot drives at a tenth of its
+    # limits in every run.
+    odom_topic: /mobile_base_controller/odom
     controller_frequency: 10.0
     min_x_velocity_threshold: 0.001
     min_y_velocity_threshold: 0.5
