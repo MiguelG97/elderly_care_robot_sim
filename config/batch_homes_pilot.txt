@@ -1,0 +1,9 @@
+# Pilot of the other homes: each home, baseline and social, 1 seed.
+# A fix found here changes the commit, and run_batch.sh would not let a paper batch resume
+# across it, so every home has to pass this before any paper batch. Columns: home social seed
+property_1 false 1
+property_1 true  1
+property_2 false 1
+property_2 true  1
+property_3 false 1
+property_3 true  1
