@@ -17,7 +17,7 @@ Then one of:
   ros2 run elderly_care_robot_sim task_runner.py --ros-args -p use_sim_time:=true -p home:=guest_flat \
     -p task:=resident
 
-Tasks (goals come from the home's annotations.yaml, written by tools/scan_to_world.py):
+Tasks:
   patrol    visit the patrol goals (every room the robot can reach), nearest first, looping;
             skips rooms named in patrol_skip and goals within 0.5 m of the dock
   room      go to the most open spot of the named room
@@ -39,6 +39,12 @@ social is only written to the log: pass the same value as navigation.launch.py's
 Nav2 only drives to a goal's position (its goal checker accepts any heading). Where the heading
 matters, the dock and facing the resident, the robot then turns on the spot with Nav2's spin
 behaviour, using Nav2's own heading estimate; that turn counts towards the job's time.
+
+Lost robot: when Nav2 gives up and its pose puts the robot inside a wall or furniture, the
+robot cannot be there, so its localisation is wrong. It then spreads AMCL's guesses around
+the current estimate and asks AMCL to re-check them against the laser without moving, and
+tries the goal again while the job's time lasts. Each such re-localisation is counted in the
+row's relocalised column.
 
 Docked = Nav2 succeeded AND the true pose (/ground_truth/odom, not AMCL) is within
 dock_xy_tol and dock_yaw_tol of the dock pose (0.25 m, 0.25 rad: Nav2's goal checker stops
@@ -72,12 +78,14 @@ import yaml
 from action_msgs.msg import GoalStatus
 from ament_index_python.packages import get_package_share_directory
 from builtin_interfaces.msg import Duration
+from geometry_msgs.msg import PoseWithCovarianceStamped
 from nav2_msgs.action import NavigateToPose, Spin
 from nav_msgs.msg import Odometry
 from rclpy.action import ActionClient
 from rclpy.node import Node
 from rclpy.time import Time
 from std_msgs.msg import String
+from std_srvs.srv import Empty
 from tf2_ros import Buffer, TransformListener
 
 FIELDS = ['run_id', 'home', 'social', 'seed', 'n', 'kind', 'target', 'goal_x', 'goal_y', 'goal_yaw',
@@ -85,7 +93,15 @@ FIELDS = ['run_id', 'home', 'social', 'seed', 'n', 'kind', 'target', 'goal_x', '
           'attempts', 'path_m', 'end_x', 'end_y', 'err_xy_m', 'err_yaw_rad',
           'loc_err_m', 'loc_err_yaw_rad', 'odom_drift_m', 'odom_drift_yaw_rad',
           'robot_x', 'robot_y', 'robot_room', 'resident_x', 'resident_y', 'resident_room',
-          'resident_doorway', 'resident_dist_m']
+          'resident_doorway', 'resident_dist_m', 'relocalised']
+# The estimate counts as lost when a disc this size around it overlaps walls or furniture:
+# the robot's 0.275 m radius minus more than AMCL's usual error near walls (about 0.1 m),
+# so a normal estimate never triggers it.
+LOST_RADIUS = 0.15
+# Guesses are spread this much around the lost estimate.
+RELOC_XY_STD = 0.5
+RELOC_YAW_STD = 0.5
+RELOC_UPDATES = 20         # laser updates AMCL makes without motion to settle on one pose
 STATUS = {GoalStatus.STATUS_SUCCEEDED: 'succeeded', GoalStatus.STATUS_CANCELED: 'canceled',
           GoalStatus.STATUS_ABORTED: 'aborted'}
 
@@ -227,6 +243,9 @@ class TaskRunner(Node):
         self.events = self.create_publisher(String, '/task_events', 10)
         self.client = ActionClient(self, NavigateToPose, 'navigate_to_pose')
         self.spinner = ActionClient(self, Spin, 'spin')
+        self.initial_pose = self.create_publisher(PoseWithCovarianceStamped, '/initialpose', 1)
+        self.nomotion = self.create_client(Empty, '/request_nomotion_update')
+        self.relocalisations = 0
         self.n = 0
         self.next_call = None
 
@@ -339,6 +358,10 @@ class TaskRunner(Node):
             code = getattr(r.result, 'error_code', 0)
             msg = getattr(r.result, 'error_msg', '')
             error = f'{code} {msg}'.strip() if code else ''
+            if status == 'aborted' and self.lost() and self.now() - start + 1.0 < timeout:
+                self.get_logger().warn('Nav2 puts the robot inside an obstacle; relocalising, then trying again')
+                self.relocalise()
+                continue
             if status == 'aborted' and not self.pose_ready() and self.now() - start + 1.0 < timeout:
                 self.get_logger().warn('Nav2 lost the robot pose; waiting for it, then trying again')
                 continue
@@ -346,6 +369,29 @@ class TaskRunner(Node):
                 return status, status, error, attempts
             self.get_logger().warn(f'Nav2 aborted ({error or "no error code"}); trying again')
             self.wait(1.0)
+
+    def lost(self):
+        est = self.estimate()
+        return est is not None and not self.home.fits(est[0], est[1], LOST_RADIUS)
+
+    def relocalise(self):
+        est = self.estimate()
+        self.relocalisations += 1
+        msg = PoseWithCovarianceStamped()
+        msg.header.frame_id = 'map'
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.pose.pose.position.x, msg.pose.pose.position.y = est[0], est[1]
+        msg.pose.pose.orientation.z, msg.pose.pose.orientation.w = math.sin(est[2] / 2), math.cos(est[2] / 2)
+        cov = [0.0] * 36
+        cov[0] = cov[7] = RELOC_XY_STD ** 2
+        cov[35] = RELOC_YAW_STD ** 2
+        msg.pose.covariance = cov
+        self.initial_pose.publish(msg)
+        self.wait(0.5)
+        for _ in range(RELOC_UPDATES):
+            if self.nomotion.wait_for_service(timeout_sec=1.0):
+                self.nomotion.call_async(Empty.Request())
+            self.wait(0.3)
 
     def turn_to(self, yaw, timeout):
         """Turn on the spot to yaw, as Nav2 estimates the heading. Returns '' or a failure reason."""
@@ -401,7 +447,7 @@ class TaskRunner(Node):
             retry=False, turn=False):
         row = {'kind': kind, 'target': target, 'goal_x': round(x, 3), 'goal_y': round(y, 3),
                'goal_yaw': round(yaw, 4), 't_start': round(self.now(), 2), **self.where()}
-        path0 = self.odometer
+        path0, reloc0 = self.odometer, self.relocalisations
         timeout = timeout or self.p['task_timeout']
         outcome, status, error, attempts = self.navigate(x, y, yaw, timeout, interruptible, retarget, retry)
         turned = ''
@@ -410,7 +456,7 @@ class TaskRunner(Node):
                 yaw = math.atan2(self.resident[1] - self.robot[1], self.resident[0] - self.robot[0])
             turned = self.turn_to(yaw, max(1.0, timeout - (self.now() - row['t_start'])))
         row.update(t_end=round(self.now(), 2), nav2_status=status, nav2_error=error, attempts=attempts,
-                   path_m=round(self.odometer - path0, 3))
+                   path_m=round(self.odometer - path0, 3), relocalised=self.relocalisations - reloc0)
         row['duration_s'] = round(row['t_end'] - row['t_start'], 2)
         if self.robot:
             row.update(end_x=round(self.robot[0], 3), end_y=round(self.robot[1], 3),
