@@ -46,6 +46,11 @@ the current estimate and asks AMCL to re-check them against the laser without mo
 tries the goal again while the job's time lasts. Each such re-localisation is counted in the
 row's relocalised column.
 
+Wedged robot: when Nav2 gives up with a wall or door jamb within a few centimetres of the
+robot's edge (seen by its own laser), Nav2 counts every move as a collision and would never
+move again. The robot then creeps 0.15 m straight ahead, or back if the laser shows something
+ahead, and tries the goal again. Each such nudge is counted in the row's unstuck column.
+
 Docked = Nav2 succeeded AND the true pose (/ground_truth/odom, not AMCL) is within
 dock_xy_tol and dock_yaw_tol of the dock pose (0.25 m, 0.25 rad: Nav2's goal checker stops
 within 0.05 of where AMCL thinks it is, plus room for AMCL's error). The final errors are
@@ -78,11 +83,13 @@ import yaml
 from action_msgs.msg import GoalStatus
 from ament_index_python.packages import get_package_share_directory
 from builtin_interfaces.msg import Duration
-from geometry_msgs.msg import PoseWithCovarianceStamped
+from geometry_msgs.msg import PoseWithCovarianceStamped, Twist
 from nav2_msgs.action import NavigateToPose, Spin
 from nav_msgs.msg import Odometry
+from sensor_msgs.msg import LaserScan
 from rclpy.action import ActionClient
 from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
 from std_msgs.msg import String
 from std_srvs.srv import Empty
@@ -93,7 +100,7 @@ FIELDS = ['run_id', 'home', 'social', 'seed', 'n', 'kind', 'target', 'goal_x', '
           'attempts', 'path_m', 'end_x', 'end_y', 'err_xy_m', 'err_yaw_rad',
           'loc_err_m', 'loc_err_yaw_rad', 'odom_drift_m', 'odom_drift_yaw_rad',
           'robot_x', 'robot_y', 'robot_room', 'resident_x', 'resident_y', 'resident_room',
-          'resident_doorway', 'resident_dist_m', 'relocalised']
+          'resident_doorway', 'resident_dist_m', 'relocalised', 'unstuck']
 # The estimate counts as lost when a disc this size around it overlaps walls or furniture:
 # the robot's 0.275 m radius minus more than AMCL's usual error near walls (about 0.1 m),
 # so a normal estimate never triggers it.
@@ -102,6 +109,12 @@ LOST_RADIUS = 0.15
 RELOC_XY_STD = 0.5
 RELOC_YAW_STD = 0.5
 RELOC_UPDATES = 20         # laser updates AMCL makes without motion to settle on one pose
+# Wedged: the laser sees something within the robot's radius plus this. In homes_pilot the
+# robot froze for good 0.03-0.04 m beyond its radius from a door jamb: the costmap's 0.05 m
+# cells put the jamb inside it. A centred robot in a 0.71 m door is 0.08 m clear.
+UNSTICK_MARGIN = 0.06
+UNSTICK_DIST = 0.15        # m crept, enough to bring a jamb beside the robot clear of it
+UNSTICK_SPEED = 0.05       # m/s, slow enough for a push against something unseen to be harmless
 STATUS = {GoalStatus.STATUS_SUCCEEDED: 'succeeded', GoalStatus.STATUS_CANCELED: 'canceled',
           GoalStatus.STATUS_ABORTED: 'aborted'}
 
@@ -246,6 +259,12 @@ class TaskRunner(Node):
         self.initial_pose = self.create_publisher(PoseWithCovarianceStamped, '/initialpose', 1)
         self.nomotion = self.create_client(Empty, '/request_nomotion_update')
         self.relocalisations = 0
+        self.scan = None
+        self.create_subscription(LaserScan, '/scan_raw', self.on_scan, qos_profile_sensor_data)
+        # Nav2's own velocity input to twist_mux: free once Nav2 has given up the goal, and
+        # teleop (key_vel) still overrides it.
+        self.nudge = self.create_publisher(Twist, '/nav_vel', 1)
+        self.unsticks = 0
         self.n = 0
         self.next_call = None
 
@@ -275,6 +294,9 @@ class TaskRunner(Node):
         except Exception:
             return False
         return self.now() - (stamp.sec + stamp.nanosec * 1e-9) <= max_age
+
+    def on_scan(self, msg):
+        self.scan = msg
 
     def on_person(self, msg):
         if msg.child_frame_id in ('resident', ''):
@@ -362,6 +384,11 @@ class TaskRunner(Node):
                 self.get_logger().warn('Nav2 puts the robot inside an obstacle; relocalising, then trying again')
                 self.relocalise()
                 continue
+            if (status == 'aborted' and self.wedged()
+                    and self.now() - start + UNSTICK_DIST / UNSTICK_SPEED + 1.0 < timeout):
+                self.get_logger().warn('Nav2 gave up with an obstacle at the robot\'s edge; creeping clear, then trying again')
+                self.unstick()
+                continue
             if status == 'aborted' and not self.pose_ready() and self.now() - start + 1.0 < timeout:
                 self.get_logger().warn('Nav2 lost the robot pose; waiting for it, then trying again')
                 continue
@@ -392,6 +419,38 @@ class TaskRunner(Node):
             if self.nomotion.wait_for_service(timeout_sec=1.0):
                 self.nomotion.call_async(Empty.Request())
             self.wait(0.3)
+
+    def laser_points(self):
+        """The last scan's points as (x, y) in base_footprint, or [] without a scan."""
+        s = self.scan
+        if s is None:
+            return []
+        try:
+            t = self.tf.lookup_transform('base_footprint', s.header.frame_id, Time()).transform
+        except Exception:
+            return []
+        q = t.rotation
+        yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+        return [(t.translation.x + r * math.cos(s.angle_min + i * s.angle_increment + yaw),
+                 t.translation.y + r * math.sin(s.angle_min + i * s.angle_increment + yaw))
+                for i, r in enumerate(s.ranges) if s.range_min < r < s.range_max]
+
+    def wedged(self):
+        limit = self.p['robot_radius'] + UNSTICK_MARGIN
+        return any(math.hypot(x, y) <= limit for x, y in self.laser_points())
+
+    def unstick(self):
+        self.unsticks += 1
+        r = self.p['robot_radius']
+        ahead = any(0 < x < r + UNSTICK_DIST + 0.05 and abs(y) < r for x, y in self.laser_points())
+        cmd = Twist()
+        cmd.linear.x = -UNSTICK_SPEED if ahead else UNSTICK_SPEED
+        end = self.now() + UNSTICK_DIST / UNSTICK_SPEED
+        while rclpy.ok() and self.now() < end:
+            self.nudge.publish(cmd)
+            self.wait(0.1)
+        self.nudge.publish(Twist())
+        self.wait(0.5)
 
     def turn_to(self, yaw, timeout):
         """Turn on the spot to yaw, as Nav2 estimates the heading. Returns '' or a failure reason."""
@@ -447,7 +506,7 @@ class TaskRunner(Node):
             retry=False, turn=False):
         row = {'kind': kind, 'target': target, 'goal_x': round(x, 3), 'goal_y': round(y, 3),
                'goal_yaw': round(yaw, 4), 't_start': round(self.now(), 2), **self.where()}
-        path0, reloc0 = self.odometer, self.relocalisations
+        path0, reloc0, unstuck0 = self.odometer, self.relocalisations, self.unsticks
         timeout = timeout or self.p['task_timeout']
         outcome, status, error, attempts = self.navigate(x, y, yaw, timeout, interruptible, retarget, retry)
         turned = ''
@@ -456,7 +515,8 @@ class TaskRunner(Node):
                 yaw = math.atan2(self.resident[1] - self.robot[1], self.resident[0] - self.robot[0])
             turned = self.turn_to(yaw, max(1.0, timeout - (self.now() - row['t_start'])))
         row.update(t_end=round(self.now(), 2), nav2_status=status, nav2_error=error, attempts=attempts,
-                   path_m=round(self.odometer - path0, 3), relocalised=self.relocalisations - reloc0)
+                   path_m=round(self.odometer - path0, 3), relocalised=self.relocalisations - reloc0,
+                   unstuck=self.unsticks - unstuck0)
         row['duration_s'] = round(row['t_end'] - row['t_start'], 2)
         if self.robot:
             row.update(end_x=round(self.robot[0], 3), end_y=round(self.robot[1], 3),

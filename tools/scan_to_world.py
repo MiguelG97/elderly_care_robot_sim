@@ -55,6 +55,8 @@ FLOOR_FURNITURE = 0.3  # furniture starting higher than this sits on something e
 PATROL_SPACING = 1.5   # patrol goals at least this far apart: the laser (~5 m range) sees the
                        # floor between them
 PATROL_CLEARANCE = ROBOT_RADIUS + 0.1  # Nav2 stops short of goals inside the inflated costmap
+SEAL_TOL = 0.15        # outer wall pieces sit within this of the home's outermost wall line
+SEAL_THICK = 0.35      # thicker than this along the normal, a piece is a cross wall, not the line
 
 
 def read_scan(path):
@@ -138,6 +140,68 @@ def classify(verts, groups):
         else:
             g['kind'] = 'raised'      # wall cabinet, item on a table: visual only
     return slab, floor_z
+
+
+def seal_outer_walls(verts, groups, floor_z):
+    """Close every opening in the four outermost wall lines with a wall box: stretches of wall
+    the scan missed and the doors out of the home. Property 1's scan lacked 2.7 m of outer
+    wall; the robot planned through the gap, drove off the floor slab and fell out of the
+    world. An indoor robot has no reason to leave, and outside doors are normally shut.
+    Only the bounding lines are sealed, so an L-shaped home's inner corner stays as scanned.
+    Returns the boxes added as (axis, along_from, along_to)."""
+    walls = [g for g in groups if g['kind'] == 'wall']
+    if not walls:
+        return []
+    wall_top = max(g['hi'][2] for g in groups)
+    colour = walls[0]['colour']
+    added = []
+    for a in (0, 1):
+        b = 1 - a
+        for side in (max, min):
+            edge = side(g['hi'][a] if side is max else g['lo'][a] for g in walls)
+            line = [g for g in walls if g['size'][a] <= SEAL_THICK
+                    and abs((g['hi'][a] if side is max else g['lo'][a]) - edge) <= SEAL_TOL]
+            if len(line) < 1:
+                continue
+            covered = set()
+            for g in line:
+                for t in g['tris']:
+                    p, q, r = (verts[i] for i in t)
+                    n = max(1, int(max(math.dist(p, q), math.dist(q, r), math.dist(r, p)) / (GRID / 2)))
+                    for i in range(n + 1):
+                        for j in range(n + 1 - i):
+                            u, v = i / n, j / n
+                            z = p[2] + u * (q[2] - p[2]) + v * (r[2] - p[2]) - floor_z
+                            if MAP_BAND[0] < z < MAP_BAND[1]:
+                                covered.add(int(math.floor((p[b] + u * (q[b] - p[b]) + v * (r[b] - p[b])) / GRID)))
+            if not covered:
+                continue
+            a_lo, a_hi = min(g['lo'][a] for g in line), max(g['hi'][a] for g in line)
+            k, last = min(covered), max(covered)
+            while k < last:
+                if k in covered:
+                    k += 1
+                    continue
+                start = k
+                while k not in covered:
+                    k += 1
+                lo_b, hi_b = start * GRID - GRID / 2, k * GRID + GRID / 2
+                box = [0.0] * 6
+                box[a], box[3 + a] = a_lo, a_hi
+                box[b], box[3 + b] = lo_b, hi_b
+                box[2], box[5] = floor_z, wall_top
+                base = len(verts)
+                verts.extend((x, y, z) for x in (box[0], box[3]) for y in (box[1], box[4])
+                             for z in (box[2], box[5]))
+                # corners: index = 4*ix + 2*iy + iz
+                quads = ((0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3))
+                tris = [(base + q[0], base + q[i], base + q[i + 1]) for q in quads for i in (1, 2)]
+                g = {'mat': 'seal', 'colour': colour, 'tris': tris, 'kind': 'wall'}
+                g['lo'], g['hi'] = bounds(verts, tris)
+                g['size'] = [g['hi'][m] - g['lo'][m] for m in range(3)]
+                groups.append(g)
+                added.append(('xy'[a] + ('+' if side is max else '-'), lo_b, hi_b))
+    return added
 
 
 def footprint_box(pts):
@@ -724,7 +788,8 @@ def main():
 
     verts, groups = parse(*read_scan(args.scan))
     slab, floor_z = classify(verts, groups)
-    out = os.path.join(os.path.abspath(args.out), args.name)
+    sealed = seal_outer_walls(verts, groups, floor_z)
+    out =os.path.join(os.path.abspath(args.out), args.name)
     os.makedirs(os.path.join(out, 'meshes'), exist_ok=True)
 
     kinds = {}
@@ -829,6 +894,8 @@ def main():
     print(f'Wrote {out}')
     print('Elements: ' + ', '.join(f'{v} {k}' for k, v in sorted(kinds.items())))
     print(f'Doors removed: {kinds.get("door", 0)}; furniture collision boxes: {kinds.get("furniture", 0)}')
+    print('Outer wall sealed: ' + (', '.join(f'{s} {b0:.2f}..{b1:.2f} ({b1 - b0:.2f} m)' for s, b0, b1 in sealed)
+                                   if sealed else 'no openings'))
     print(f'Free floor inside: {free * GRID * GRID:.1f} m2. TIAGo (radius {ROBOT_RADIUS} m) can cover '
           f'{100 * covered / max(free, 1):.0f}% of it; its centre can reach {100 * len(region) / max(free, 1):.0f}%.')
     print(f'Spawn (most open spot): x={sx:.2f} y={sy:.2f}, clearance {clear[spawn]:.2f} m')

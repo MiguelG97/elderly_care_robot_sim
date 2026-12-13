@@ -261,7 +261,9 @@ planner_server:
       plugin: "nav2_navfn_planner::NavfnPlanner"
       tolerance: 0.5
       use_astar: false
-      allow_unknown: true
+      # Unknown is only outside the home: planning through it took the robot out of a door
+      # or a gap in a scanned wall and off the floor slab.
+      allow_unknown: false
 
 smoother_server:
   ros__parameters:
