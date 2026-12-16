@@ -11,7 +11,7 @@ Writes homes/<name>/ (git-ignored, the homes are private):
   meshes/walls.obj             walls only, used as the collision mesh
   <name>.world                 the world to launch, with a dock plate at the dock pose
   map.pgm, map.yaml            Nav2 map in Gazebo world coordinates: what the laser sees, for AMCL
-  costmap.pgm, costmap.yaml    the same plus furniture boxes, for planning (navigation.launch.py
+  costmap.pgm, costmap.yaml    the same plus furniture boxes and outside as wall, for planning (navigation.launch.py
                                serves it on /costmap_map when it sits next to map.yaml)
   annotations.yaml, rooms.pgm  rooms (named from the floor-plan CSV given with --floorplan),
                                doorways, narrow passages, a suggested dock pose, resident
@@ -830,7 +830,9 @@ def main():
                                       band=(0.02, 10.0)), nx, ny, cells=3)
     outside = [not e for e in enclosed([w or d for w, d in zip(full_walls, doors)], nx, ny)]
     inside = [not o and not out for o, out in zip(occ, outside)]
-    clear = clearance(occ, nx, ny)
+    # Outside counts as wall here too, so goals, dock and spots keep clear of an opening the
+    # scan left in the outer wall, as the planner does (costmap.pgm below).
+    clear = clearance([o or out for o, out in zip(occ, outside)], nx, ny)
     region = largest_region([i and c > ROBOT_RADIUS for i, c in zip(inside, clear)], nx, ny)
     spawn = max(region, key=lambda k: clear[k])
     sx, sy = x0 + (spawn % nx + 0.5) * GRID, y0 + (spawn // nx + 0.5) * GRID
@@ -871,11 +873,14 @@ def main():
             px, py = x0 + (k % nx + 0.5) * GRID - fx, y0 + (k // nx + 0.5) * GRID - fy
             if abs(px * c + py * s_) <= length / 2 and abs(-px * s_ + py * c) <= width / 2:
                 boxed[k] = 1
-    for stem, cells in (('map', seen), ('costmap', boxed)):
+    # Outside is unknown for AMCL but a wall for planning: Nav2's obstacle layer marks what the
+    # laser sees through an outside door as free, which turned unknown into floor, and in
+    # Property 3 the robot planned out of the front door and off the floor slab.
+    for stem, cells, out_value in (('map', seen, 205), ('costmap', boxed, 0)):
         with open(os.path.join(out, f'{stem}.pgm'), 'wb') as f:
             f.write(f'P5\n{nx} {ny}\n255\n'.encode())
             for y in range(ny - 1, -1, -1):
-                f.write(bytes(0 if cells[y * nx + x] else 205 if outside[y * nx + x] else 254
+                f.write(bytes(0 if cells[y * nx + x] else out_value if outside[y * nx + x] else 254
                               for x in range(nx)))
         with open(os.path.join(out, f'{stem}.yaml'), 'w') as f:
             f.write(f'image: {stem}.pgm\nmode: trinary\nresolution: {GRID}\norigin: [{x0:.3f}, {y0:.3f}, 0]\n'

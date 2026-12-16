@@ -46,10 +46,11 @@ the current estimate and asks AMCL to re-check them against the laser without mo
 tries the goal again while the job's time lasts. Each such re-localisation is counted in the
 row's relocalised column.
 
-Wedged robot: when Nav2 gives up with a wall or door jamb within a few centimetres of the
-robot's edge (seen by its own laser), Nav2 counts every move as a collision and would never
-move again. The robot then creeps 0.15 m straight ahead, or back if the laser shows something
-ahead, and tries the goal again. Each such nudge is counted in the row's unstuck column.
+Wedged robot: with a wall, door jamb or furniture within a few centimetres of the robot's
+edge, Nav2 counts every move as a collision
+and would never move again. When Nav2 gives up there, or the robot has not moved for
+stall_time while trying, it creeps 0.15 m straight ahead or back, whichever the map and laser
+show more room for, and tries the goal again. Each nudge is counted in the row's unstuck column.
 
 Docked = Nav2 succeeded AND the true pose (/ground_truth/odom, not AMCL) is within
 dock_xy_tol and dock_yaw_tol of the dock pose (0.25 m, 0.25 rad: Nav2's goal checker stops
@@ -113,6 +114,11 @@ RELOC_UPDATES = 20         # laser updates AMCL makes without motion to settle o
 # robot froze for good 0.03-0.04 m beyond its radius from a door jamb: the costmap's 0.05 m
 # cells put the jamb inside it. A centred robot in a 0.71 m door is 0.08 m clear.
 UNSTICK_MARGIN = 0.06
+# A jamb beside or behind the robot is outside the laser's 220 degrees, so the map is checked
+# too. Nav2's own recoveries can keep a goal alive for minutes without moving the robot (a
+# 180 s patrol timed out that way), so a still robot is checked while the goal runs too.
+STALL_TIME = 20.0          # s, Nav2's controller patience
+STALL_MOVE = 0.05          # m
 UNSTICK_DIST = 0.15        # m crept, enough to bring a jamb beside the robot clear of it
 UNSTICK_SPEED = 0.05       # m/s, slow enough for a push against something unseen to be harmless
 STATUS = {GoalStatus.STATUS_SUCCEEDED: 'succeeded', GoalStatus.STATUS_CANCELED: 'canceled',
@@ -360,6 +366,7 @@ class TaskRunner(Node):
                 return 'rejected', '', '', attempts
             result = handle.get_result_async()
             last_check = self.now()
+            still_since, still_at, stalled = self.now(), self.estimate(), False
             while rclpy.ok() and not result.done():
                 rclpy.spin_once(self, timeout_sec=0.05)
                 if self.now() - start > timeout:
@@ -375,6 +382,18 @@ class TaskRunner(Node):
                         newer = self.send(*new)
                         if newer is not None:
                             handle, result = newer, newer.get_result_async()
+                if self.now() - still_since >= STALL_TIME:
+                    here = self.estimate()
+                    if (here and still_at and math.hypot(here[0] - still_at[0], here[1] - still_at[1]) < STALL_MOVE
+                            and self.wedged() and self.now() - start + UNSTICK_DIST / UNSTICK_SPEED + 1.0 < timeout):
+                        self.cancel(handle, result)
+                        stalled = True
+                        break
+                    still_since, still_at = self.now(), here
+            if stalled:
+                self.get_logger().warn('The robot has not moved with an obstacle at its edge; creeping clear, then trying again')
+                self.unstick()
+                continue
             r = result.result()
             status = STATUS.get(r.status, str(r.status))
             code = getattr(r.result, 'error_code', 0)
@@ -437,14 +456,37 @@ class TaskRunner(Node):
 
     def wedged(self):
         limit = self.p['robot_radius'] + UNSTICK_MARGIN
+        est = self.estimate()
+        if est and not self.home.fits(est[0], est[1], limit):
+            return True
         return any(math.hypot(x, y) <= limit for x, y in self.laser_points())
+
+    def room_at(self, x, y):
+        """Largest disc (0.025 m steps, up to the wedge limit) free on the map at (x, y)."""
+        best = 0.0
+        for k in range(1, int((self.p['robot_radius'] + UNSTICK_MARGIN) / 0.025) + 1):
+            if not self.home.fits(x, y, k * 0.025):
+                break
+            best = k * 0.025
+        return best
 
     def unstick(self):
         self.unsticks += 1
         r = self.p['robot_radius']
-        ahead = any(0 < x < r + UNSTICK_DIST + 0.05 and abs(y) < r for x, y in self.laser_points())
+        points = self.laser_points()
+        ahead = any(0 < x < r + UNSTICK_DIST + 0.05 and abs(y) < r for x, y in points)
+        sign = 1.0
+        est = self.estimate()
+        if est:
+            room = {d: self.room_at(est[0] + d * UNSTICK_DIST * math.cos(est[2]),
+                                    est[1] + d * UNSTICK_DIST * math.sin(est[2])) for d in (1.0, -1.0)}
+            if ahead:
+                room[1.0] = -1.0
+            sign = 1.0 if room[1.0] >= room[-1.0] else -1.0
+        elif ahead:
+            sign = -1.0
         cmd = Twist()
-        cmd.linear.x = -UNSTICK_SPEED if ahead else UNSTICK_SPEED
+        cmd.linear.x = sign * UNSTICK_SPEED
         end = self.now() + UNSTICK_DIST / UNSTICK_SPEED
         while rclpy.ok() and self.now() < end:
             self.nudge.publish(cmd)
