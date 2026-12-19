@@ -55,6 +55,9 @@ FLOOR_FURNITURE = 0.3  # furniture starting higher than this sits on something e
 PATROL_SPACING = 1.5   # patrol goals at least this far apart: the laser (~5 m range) sees the
                        # floor between them
 PATROL_CLEARANCE = ROBOT_RADIUS + 0.1  # Nav2 stops short of goals inside the inflated costmap
+STOP_KEEP = 1.0        # patrol goals at least this far from where the resident stands: both picked
+                       # the most open spot, so the robot was sent onto the person
+DOCK_KEEP = 0.55       # and this far from the dock: task_runner.py skips goals within 0.5 m of it
 SEAL_TOL = 0.15        # outer wall pieces sit within this of the home's outermost wall line
 SEAL_THICK = 0.35      # thicker than this along the normal, a piece is a cross wall, not the line
 
@@ -477,6 +480,37 @@ def name_rooms(shapes, plan):
     return out
 
 
+def patrol_goals(rooms, reach, clear, centre, stops=(), dock=None):
+    """([goal], [unreachable room], [room whose goals could not keep off the resident's stops]).
+    In every room the robot's centre can reach, the most open spot, then the most open spots
+    at least PATROL_SPACING from the goals already chosen, all STOP_KEEP from the stops and
+    DOCK_KEEP from the dock where the room allows."""
+    patrol, unreachable, crowded = [], [], []
+    for name, r in rooms:
+        cells = [k for k in r if k in reach]
+        if not cells:
+            unreachable.append(name)
+            continue
+        roomy = [k for k in cells if clear[k] >= PATROL_CLEARANCE] or [max(cells, key=lambda k: clear[k])]
+        if dock:
+            roomy = [k for k in roomy if math.dist(centre(k), dock[:2]) >= DOCK_KEEP] or roomy
+        away = [k for k in roomy if all(math.dist(centre(k), s) >= STOP_KEEP for s in stops)]
+        if not away:
+            crowded.append(name)
+        chosen = []
+        for k in sorted(away or roomy, key=lambda k: -clear[k]):
+            if all(math.dist(centre(k), c) >= PATROL_SPACING for c in chosen):
+                chosen.append(centre(k))
+                patrol.append({'room': name, 'x': centre(k)[0], 'y': centre(k)[1], 'clearance': clear[k]})
+    return patrol, unreachable, crowded
+
+
+def patrol_lines(patrol):
+    return ['patrol:  # goals covering every room the robot can reach (task_runner.py)'] + [
+        f'  - {{room: "{p["room"]}", x: {p["x"]:.2f}, y: {p["y"]:.2f}, clearance: {p["clearance"]:.2f}}}'
+        for p in patrol]
+
+
 def annotate(out, verts, groups, floor_z, occ, clear, reach, x0, y0, nx, ny, plan, spawn):
     def centre(k):
         return x0 + (k % nx + 0.5) * GRID, y0 + (k // nx + 0.5) * GRID
@@ -579,21 +613,8 @@ def annotate(out, verts, groups, floor_z, occ, clear, reach, x0, y0, nx, ny, pla
         k = max(r, key=lambda k: clear[k])
         spots.append({'room': names[i], 'x': centre(k)[0], 'y': centre(k)[1]})
 
-    # Patrol goals: in every room the robot's centre can reach, the most open spot, then the
-    # most open spots at least PATROL_SPACING from the goals already chosen.
-    patrol, unreachable = [], []
-    for i, r in enumerate(keep):
-        cells = [k for k in r if k in reach]
-        if not cells:
-            unreachable.append(names[i])
-            continue
-        roomy = [k for k in cells if clear[k] >= PATROL_CLEARANCE] or [max(cells, key=lambda k: clear[k])]
-        chosen = []
-        for k in sorted(roomy, key=lambda k: -clear[k]):
-            cx, cy = centre(k)
-            if all(math.hypot(cx - px, cy - py) >= PATROL_SPACING for px, py in chosen):
-                chosen.append((cx, cy))
-                patrol.append({'room': names[i], 'x': cx, 'y': cy, 'clearance': clear[k]})
+    rooms = list(zip(names, keep))
+    patrol, unreachable, _ = patrol_goals(rooms, reach, clear, centre)
 
     with open(os.path.join(out, 'rooms.pgm'), 'wb') as f:
         f.write(f'P5\n{nx} {ny}\n255\n'.encode())
@@ -629,9 +650,7 @@ def annotate(out, verts, groups, floor_z, occ, clear, reach, x0, y0, nx, ny, pla
     lines.append('resident_spots:  # most open floor in each room the resident uses')
     for sp in spots:
         lines.append(f'  - {{room: "{sp["room"]}", x: {sp["x"]:.2f}, y: {sp["y"]:.2f}}}')
-    lines.append('patrol:  # goals covering every room the robot can reach (task_runner.py)')
-    for p in patrol:
-        lines.append(f'  - {{room: "{p["room"]}", x: {p["x"]:.2f}, y: {p["y"]:.2f}, clearance: {p["clearance"]:.2f}}}')
+    lines += patrol_lines(patrol)
     lines.append('unreachable_rooms: [' + ', '.join(f'"{n}"' for n in unreachable) + ']  # no spot TIAGo\'s centre can reach')
     with open(os.path.join(out, 'annotations.yaml'), 'w') as f:
         f.write('\n'.join(lines) + '\n')
@@ -682,8 +701,7 @@ def annotate(out, verts, groups, floor_z, occ, clear, reach, x0, y0, nx, ny, pla
     print(f'Doors: {len(door_list)}; narrow passages (< {NARROW} m): {len(passage_list)}')
     print('Dock (suggested, red on the image): ' +
           (f'x={centre(dock[1])[0]:.2f} y={centre(dock[1])[1]:.2f} in {dock[3]}' if dock else 'none found'))
-    print(f'Patrol goals: {len(patrol)}' + (f'; rooms the robot cannot reach: {", ".join(unreachable)}' if unreachable else ''))
-    return (*centre(dock[1]), dock[2]) if dock else None
+    return ((*centre(dock[1]), dock[2]) if dock else None), rooms
 
 
 MODEL_SDF = """<?xml version="1.0"?>
@@ -886,15 +904,29 @@ def main():
             f.write(f'image: {stem}.pgm\nmode: trinary\nresolution: {GRID}\norigin: [{x0:.3f}, {y0:.3f}, 0]\n'
                     'negate: 0\noccupied_thresh: 0.65\nfree_thresh: 0.196\n')
 
-    dock = annotate(out, verts, groups, floor_z, occ, clear, reach, x0, y0, nx, ny,
-                    read_floorplan(args.floorplan) if args.floorplan else {}, (sx, sy))
+    dock, rooms = annotate(out, verts, groups, floor_z, occ, clear, reach, x0, y0, nx, ny,
+                           read_floorplan(args.floorplan) if args.floorplan else {}, (sx, sy))
     with open(os.path.join(out, f'{args.name}.world'), 'w') as f:
         f.write(WORLD.format(name=args.name, cx=(lo[0] + hi[0]) / 2, cy=lo[1] - 2.0,
                              cz=max(slab['size'][0], slab['size'][1]) * 1.2,
                              dock=DOCK.format(x=dock[0], y=dock[1], yaw=dock[2]) if dock else ''))
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import resident_routine
-    resident_routine.build(out)
+    stops = resident_routine.build(out)
+
+    # The routine needs a first set of goals, to keep the resident from cutting a room off;
+    # only then are the stops known for the goals to keep clear of.
+    patrol, unreachable, crowded = patrol_goals(
+        rooms, reach, clear, lambda k: (x0 + (k % nx + 0.5) * GRID, y0 + (k // nx + 0.5) * GRID), stops, dock)
+    path = os.path.join(out, 'annotations.yaml')
+    with open(path) as f:
+        text = f.read()
+    start, end = text.index('patrol:'), text.index('unreachable_rooms:')
+    with open(path, 'w') as f:
+        f.write(text[:start] + '\n'.join(patrol_lines(patrol)) + '\n' + text[end:])
+    print(f'Patrol goals: {len(patrol)}'
+          + (f'; rooms the robot cannot reach: {", ".join(unreachable)}' if unreachable else '')
+          + (f'; under {STOP_KEEP} m from a resident stop, no other spot: {", ".join(crowded)}' if crowded else ''))
 
     print(f'Wrote {out}')
     print('Elements: ' + ', '.join(f'{v} {k}' for k, v in sorted(kinds.items())))

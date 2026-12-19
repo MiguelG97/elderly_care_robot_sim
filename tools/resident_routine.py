@@ -306,7 +306,7 @@ def build(home, speed=SPEED, dwell=30.0):
     print(f'Resident routine ({name}): ' + ' -> '.join(order) + f' -> {order[0]}, looped')
     print(f'  {len(waypoints)} waypoints, {walked:.1f} m walked per loop at {speed} m/s, '
           f'{dwell:.0f} s at each stop; loop length {t:.0f} s')
-    return t
+    return [centre(stops[n][1]) for n in dict.fromkeys(order)]
 
 
 def main():
