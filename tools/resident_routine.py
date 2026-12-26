@@ -209,7 +209,7 @@ def build(home, speed=SPEED, dwell=30.0):
                     todo.append(kk)
         return seen
     free = reach()
-    goals = [(g['room'], cell(g['x'], g['y'])) for g in ann.get('patrol', [])]
+    goals = [(g['room'], cell(g['x'], g['y'])) for g in ann.get('patrol', []) + ann.get('tight_spots', [])]
     goals = [(room, k) for room, k in goals if free[k]]
 
     def leaves_rooms_open(k, room):

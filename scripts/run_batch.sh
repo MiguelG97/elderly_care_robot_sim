@@ -10,7 +10,7 @@
 #   guest_flat true  1
 #
 # Settings (environment variables, defaults in brackets):
-#   TASK [patrol]  RETURNS [3]  WALL_LIMIT seconds per run [3600]  BAG 1 = record a rosbag [1]
+#   TASK [patrol]  RETURNS [3]  WALL_LIMIT seconds per run [5400]  BAG 1 = record a rosbag [1]
 #   RESULTS root folder [~/runs]
 #   RESIDENT [scripted]  scripted, or none for an empty home
 #   TOURS [0]  patrol: stop after this many rounds of the rooms (0 = run until RETURNS is met)
@@ -49,7 +49,8 @@ TOURS=${TOURS:-0}
 ROOM=${ROOM:-}
 BAG_EXTRA=${BAG_EXTRA:-}
 NAV_PARAMS=${NAV_PARAMS:-}
-WALL_LIMIT=${WALL_LIMIT:-3600}
+# Property 1's four tight spots can add 20 min of sim time after its patrol.
+WALL_LIMIT=${WALL_LIMIT:-5400}
 BAG=${BAG:-1}
 RESULTS=${RESULTS:-$HOME/runs}
 SIM_WAIT=${SIM_WAIT:-240}
@@ -107,7 +108,7 @@ EOF
 write_record || exit 1
 [ -z "$NAV_PARAMS" ] || cp "$NAV_PARAMS" "$BATCH_DIR/nav_params.yaml"
 mkdir -p "$LOG_DIR"
-[ -f "$SUMMARY" ] || printf 'run_id\texit\twall_s\tdocked\tdock_calls\tpatrol_ok\tpatrol_goals\n' > "$SUMMARY"
+[ -f "$SUMMARY" ] || printf 'run_id\texit\twall_s\tdocked\tdock_calls\tpatrol_ok\tpatrol_goals\ttight_ok\ttight_tried\n' > "$SUMMARY"
 
 PGIDS=()
 
@@ -162,7 +163,7 @@ dock_pose() {
     "$SHARE/homes/$1/annotations.yaml"
 }
 
-summarise() {   # summarise <events.csv>: docked, dock calls, patrol successes, patrol goals
+summarise() {   # summarise <events.csv>: docked, dock calls, patrol successes, patrol goals, tight spots reached, tried
   python3 - "$1" <<'EOF'
 import csv, sys
 try:
@@ -171,8 +172,9 @@ except OSError:
     rows = []
 dock = [r for r in rows if r['kind'] == 'dock']
 patrol = [r for r in rows if r['kind'] in ('patrol', 'room') and r['result'] != 'interrupted']
+tight = [r for r in rows if r['kind'] == 'tight']
 ok = lambda rs: sum(r['result'] == 'success' for r in rs)
-print(ok(dock), len(dock), ok(patrol), len(patrol), sep='\t')
+print(ok(dock), len(dock), ok(patrol), len(patrol), ok(tight), len(tight), sep='\t')
 EOF
 }
 

@@ -33,6 +33,7 @@ and windows are single two-triangle panels; furniture is a detailed mesh; the fl
 """
 import argparse
 import csv
+import heapq
 import itertools
 import math
 import os
@@ -58,6 +59,12 @@ PATROL_CLEARANCE = ROBOT_RADIUS + 0.1  # Nav2 stops short of goals inside the in
 STOP_KEEP = 1.0        # patrol goals at least this far from where the resident stands: both picked
                        # the most open spot, so the robot was sent onto the person
 DOCK_KEEP = 0.55       # and this far from the dock: task_runner.py skips goals within 0.5 m of it
+# A goal is a tight spot when the narrowest gap on the way to it from the dock leaves the
+# robot less than UNSTICK_MARGIN in task_runner.py (0.06 m) on each side. Measured on the scan
+# at FINE: on the 5 cm grid a 0.64 m gap and a 0.68 m door look the same. In homes_pilot_v3/v4
+# Property 1's 0.64 and 0.66 m ways in froze the robot for minutes; 0.68 m doors did not.
+TIGHT_GAP = 2 * (ROBOT_RADIUS + 0.06)
+FINE = 0.01
 SEAL_TOL = 0.15        # outer wall pieces sit within this of the home's outermost wall line
 SEAL_THICK = 0.35      # thicker than this along the normal, a piece is a cross wall, not the line
 
@@ -276,10 +283,10 @@ def write_obj(path, verts, groups, floor_z, mtl_name=None, skip_floor_faces=Fals
 
 
 def occupancy(verts, groups, floor_z, x0, y0, nx, ny, kinds=('wall', 'furniture', 'raised'),
-              band=(0.02, ROBOT_HEIGHT)):
+              band=(0.02, ROBOT_HEIGHT), grid=GRID):
     """Cells holding a surface of the given kinds between the floor and robot height."""
     occ = bytearray(nx * ny)
-    step = GRID / 2
+    step = grid / 2
     for g in groups:
         if g['kind'] not in kinds:
             continue
@@ -294,13 +301,13 @@ def occupancy(verts, groups, floor_z, x0, y0, nx, ny, kinds=('wall', 'furniture'
                         continue
                     x = a[0] + u * (b[0] - a[0]) + v * (c[0] - a[0])
                     y = a[1] + u * (b[1] - a[1]) + v * (c[1] - a[1])
-                    cx, cy = int((x - x0) / GRID), int((y - y0) / GRID)
+                    cx, cy = int((x - x0) / grid), int((y - y0) / grid)
                     if 0 <= cx < nx and 0 <= cy < ny:
                         occ[cy * nx + cx] = 1
     return occ
 
 
-def clearance(occ, nx, ny):
+def clearance(occ, nx, ny, grid=GRID):
     """Approximate distance in metres from each cell to the nearest obstacle (chamfer 3-4)."""
     big = 10 ** 9
     d = [0 if o else big for o in occ]
@@ -314,7 +321,7 @@ def clearance(occ, nx, ny):
                     xx, yy = x + dx, y + dy
                     if 0 <= xx < nx and 0 <= yy < ny and d[yy * nx + xx] + w < d[k]:
                         d[k] = d[yy * nx + xx] + w
-    return [v * GRID / 3 for v in d]
+    return [v * grid / 3 for v in d]
 
 
 def close_gaps(occ, nx, ny, cells=1):
@@ -505,10 +512,75 @@ def patrol_goals(rooms, reach, clear, centre, stops=(), dock=None):
     return patrol, unreachable, crowded
 
 
-def patrol_lines(patrol):
-    return ['patrol:  # goals covering every room the robot can reach (task_runner.py)'] + [
-        f'  - {{room: "{p["room"]}", x: {p["x"]:.2f}, y: {p["y"]:.2f}, clearance: {p["clearance"]:.2f}}}'
-        for p in patrol]
+def patrol_lines(patrol, tight=()):
+    lines = ['patrol:  # goals covering every room the robot can reach (task_runner.py)']
+    lines += [f'  - {{room: "{p["room"]}", x: {p["x"]:.2f}, y: {p["y"]:.2f}, clearance: {p["clearance"]:.2f}}}'
+              for p in patrol]
+    if tight:
+        lines.append(f'tight_spots:  # goals behind a gap under {TIGHT_GAP:.2f} m (on the scan, at {FINE} m): '
+                     'tried apart from the patrol')
+        lines += [f'  - {{room: "{p["room"]}", x: {p["x"]:.2f}, y: {p["y"]:.2f}, clearance: {p["clearance"]:.2f}, '
+                  f'gap: {p["gap"]:.2f}, gap_x: {p["gap_x"]:.2f}, gap_y: {p["gap_y"]:.2f}}}' for p in tight]
+    return lines
+
+
+def narrowest_gaps(verts, groups, floor_z, footprints, outside, x0, y0, nx, ny, start, goals):
+    """(gap width, gap x, gap y) per goal: the narrowest gap on the widest way to it from
+    start, on what costmap.pgm holds (the laser band, furniture boxes, outside) at FINE."""
+    k = round(GRID / FINE)
+    fx_, fy_ = nx * k, ny * k
+    occ = occupancy(verts, groups, floor_z, x0, y0, fx_, fy_, band=MAP_BAND, grid=FINE)
+    for fx, fy, length, width, yaw in footprints:
+        c, s_ = math.cos(yaw), math.sin(yaw)
+        reach_ = math.hypot(length, width) / 2
+        for j in range(max(0, int((fy - reach_ - y0) / FINE)), min(fy_, int((fy + reach_ - y0) / FINE) + 2)):
+            for i in range(max(0, int((fx - reach_ - x0) / FINE)), min(fx_, int((fx + reach_ - x0) / FINE) + 2)):
+                px, py = x0 + (i + 0.5) * FINE - fx, y0 + (j + 0.5) * FINE - fy
+                if abs(px * c + py * s_) <= length / 2 and abs(-px * s_ + py * c) <= width / 2:
+                    occ[j * fx_ + i] = 1
+    for j in range(fy_):
+        for i in range(fx_):
+            if outside[(j // k) * nx + i // k]:
+                occ[j * fx_ + i] = 1
+    clear = clearance(occ, fx_, fy_, grid=FINE)
+
+    def cell(x, y):
+        return int((y - y0) / FINE) * fx_ + int((x - x0) / FINE)
+    steps = (1, -1, fx_, -fx_)
+    src = cell(*start)
+    best, heap = {src: clear[src]}, [(-clear[src], src)]
+    done = bytearray(fx_ * fy_)
+    while heap:
+        b, c = heapq.heappop(heap)
+        if done[c]:
+            continue
+        done[c] = 1
+        for d in steps:
+            n = c + d
+            if 0 <= n < fx_ * fy_ and not done[n] and min(-b, clear[n]) > best.get(n, 0.0):
+                best[n] = min(-b, clear[n])
+                heapq.heappush(heap, (-best[n], n))
+    out = []
+    for gx, gy in goals:
+        g = cell(gx, gy)
+        width = best.get(g, 0.0)
+        # Where the gap is: the narrowest cell on the shortest way that keeps at least that
+        # width (the widest way itself wanders anywhere just as wide).
+        prev, q = {src: None}, deque([src])
+        while q and g not in prev:
+            c = q.popleft()
+            for d in steps:
+                n = c + d
+                if 0 <= n < fx_ * fy_ and n not in prev and clear[n] >= width:
+                    prev[n] = c
+                    q.append(n)
+        pinch, c = g, g
+        while c is not None and c in prev:
+            if clear[c] < clear[pinch]:
+                pinch = c
+            c = prev[c]
+        out.append((2 * width, x0 + (pinch % fx_ + 0.5) * FINE, y0 + (pinch // fx_ + 0.5) * FINE))
+    return out
 
 
 def annotate(out, verts, groups, floor_z, occ, clear, reach, x0, y0, nx, ny, plan, spawn):
@@ -918,12 +990,20 @@ def main():
     # only then are the stops known for the goals to keep clear of.
     patrol, unreachable, crowded = patrol_goals(
         rooms, reach, clear, lambda k: (x0 + (k % nx + 0.5) * GRID, y0 + (k // nx + 0.5) * GRID), stops, dock)
+    base = dock[:2] if dock else (sx, sy)
+    gaps = narrowest_gaps(verts, groups, floor_z, footprints, outside, x0, y0, nx, ny, base,
+                          [(p['x'], p['y']) for p in patrol])
+    tight = [dict(p, gap=w, gap_x=gx, gap_y=gy) for p, (w, gx, gy) in zip(patrol, gaps) if w < TIGHT_GAP]
+    patrol = [p for p, (w, _, _) in zip(patrol, gaps) if w >= TIGHT_GAP]
     path = os.path.join(out, 'annotations.yaml')
     with open(path) as f:
         text = f.read()
     start, end = text.index('patrol:'), text.index('unreachable_rooms:')
     with open(path, 'w') as f:
-        f.write(text[:start] + '\n'.join(patrol_lines(patrol)) + '\n' + text[end:])
+        f.write(text[:start] + '\n'.join(patrol_lines(patrol, tight)) + '\n' + text[end:])
+    for p in tight:
+        print(f'Tight spot: {p["room"]} ({p["x"]:.2f}, {p["y"]:.2f}), gap {p["gap"]:.2f} m at '
+              f'({p["gap_x"]:.2f}, {p["gap_y"]:.2f})')
     print(f'Patrol goals: {len(patrol)}'
           + (f'; rooms the robot cannot reach: {", ".join(unreachable)}' if unreachable else '')
           + (f'; under {STOP_KEEP} m from a resident stop, no other spot: {", ".join(crowded)}' if crowded else ''))

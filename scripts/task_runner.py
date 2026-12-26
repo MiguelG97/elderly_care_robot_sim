@@ -52,6 +52,14 @@ and would never move again. When Nav2 gives up there, or the robot has not moved
 stall_time while trying, it creeps 0.15 m straight ahead or back, whichever the map and laser
 show more room for, and tries the goal again. Each nudge is counted in the row's unstuck column.
 
+Frozen robot: when the robot has not moved at all for FREEZE_TIME, even with nothing at its
+edge, it creeps clear as above and gives the goal up.
+
+Tight spots: the converter lists apart the goals behind a gap that leaves the robot under
+0.06 m a side (tight_spots in annotations.yaml); the patrol skips them. After the run's last
+return (patrol with returns > 0, tight true), the robot tries each from the dock within
+tight_timeout (kind tight) and drives back to the dock (kind tight_return).
+
 Docked = Nav2 succeeded AND the true pose (/ground_truth/odom, not AMCL) is within
 dock_xy_tol and dock_yaw_tol of the dock pose (0.25 m, 0.25 rad: Nav2's goal checker stops
 within 0.05 of where AMCL thinks it is, plus room for AMCL's error). The final errors are
@@ -119,6 +127,10 @@ UNSTICK_MARGIN = 0.06
 # 180 s patrol timed out that way), so a still robot is checked while the goal runs too.
 STALL_TIME = 20.0          # s, Nav2's controller patience
 STALL_MOVE = 0.05          # m
+# Not moving at all for this long ends the wait even with nothing at the robot's edge: at
+# Property 1's 0.64 m gaps Nav2 kept a path, MPPI sent near-zero speeds and the progress
+# checker never fired, for up to 20 min. Stalls that cleared by themselves lasted 20-60 s.
+FREEZE_TIME = 60.0         # s
 UNSTICK_DIST = 0.15        # m crept, enough to bring a jamb beside the robot clear of it
 UNSTICK_SPEED = 0.05       # m/s, slow enough for a push against something unseen to be harmless
 STATUS = {GoalStatus.STATUS_SUCCEEDED: 'succeeded', GoalStatus.STATUS_CANCELED: 'canceled',
@@ -171,6 +183,7 @@ class Home:
         self.names = {r['id']: r['name'] for r in self.ann['rooms']}
         self.dock = self.ann.get('dock')
         self.patrol = self.ann.get('patrol') or []
+        self.tight = self.ann.get('tight_spots') or []
 
     def cell(self, x, y):
         cx, cy = int((x - self.x0) / self.res), int((y - self.y0) / self.res)
@@ -218,6 +231,7 @@ class TaskRunner(Node):
         p = self.declare_parameters('', [
             ('home', 'guest_flat'), ('task', 'patrol'), ('room', ''), ('returns', 0), ('seed', 0),
             ('gap_min', 60.0), ('gap_max', 240.0), ('dock_timeout', 180.0), ('task_timeout', 180.0),
+            ('tight', True), ('tight_timeout', 120.0),
             ('rest', 10.0), ('duration', 0.0), ('resident_wait', 20.0), ('tours', 0),
             ('approach_distance', 1.0), ('robot_radius', 0.275),
             ('dock_xy_tol', 0.25), ('dock_yaw_tol', 0.25),
@@ -367,6 +381,7 @@ class TaskRunner(Node):
             result = handle.get_result_async()
             last_check = self.now()
             still_since, still_at, stalled = self.now(), self.estimate(), False
+            frozen_since, frozen_check, frozen_at, frozen = self.now(), self.now(), still_at, False
             while rclpy.ok() and not result.done():
                 rclpy.spin_once(self, timeout_sec=0.05)
                 if self.now() - start > timeout:
@@ -390,6 +405,23 @@ class TaskRunner(Node):
                         stalled = True
                         break
                     still_since, still_at = self.now(), here
+                if self.now() - frozen_check >= 1.0:
+                    frozen_check, here = self.now(), self.estimate()
+                    if here and (not frozen_at or math.hypot(here[0] - frozen_at[0],
+                                                             here[1] - frozen_at[1]) >= STALL_MOVE):
+                        frozen_since, frozen_at = self.now(), here
+                    elif here and self.now() - frozen_since >= FREEZE_TIME:
+                        self.cancel(handle, result)
+                        frozen = True
+                        break
+            if frozen:
+                self.get_logger().warn(f'The robot has not moved for {FREEZE_TIME:.0f} s; creeping clear'
+                                       + (', then trying again' if retry else ' and giving up the goal'))
+                if self.now() - start + UNSTICK_DIST / UNSTICK_SPEED + 1.0 < timeout:
+                    self.unstick()
+                if retry and self.now() - start + 1.0 < timeout:
+                    continue
+                return 'stuck', '', '', attempts
             if stalled:
                 self.get_logger().warn('The robot has not moved with an obstacle at its edge; creeping clear, then trying again')
                 self.unstick()
@@ -649,17 +681,20 @@ class TaskRunner(Node):
             return ''
         return self.job('resident', 'resident', *spot, retarget=retarget, check=check, turn=True)
 
-    def return_to_dock(self):
-        d = self.home.dock
+    def off_dock(self, row):
+        if row['err_xy_m'] > self.p['dock_xy_tol'] or row['err_yaw_rad'] > self.p['dock_yaw_tol']:
+            return 'off_dock'    # Nav2 believed it arrived; AMCL was off
+        return ''
 
-        def check(row):
-            if row['err_xy_m'] > self.p['dock_xy_tol'] or row['err_yaw_rad'] > self.p['dock_yaw_tol']:
-                return 'off_dock'    # Nav2 believed it arrived; AMCL was off
-            return ''
-        self.n_returns += 1
+    def return_to_dock(self, kind='dock'):
+        d = self.home.dock
+        if kind == 'dock':
+            self.n_returns += 1
         # A docking robot keeps trying until its time is up, as a real one would.
-        row = self.job('dock', d.get('room', 'dock'), d['x'], d['y'], d['yaw'], interruptible=False,
-                       timeout=self.p['dock_timeout'], check=check, retry=True, turn=True)
+        row = self.job(kind, d.get('room', 'dock'), d['x'], d['y'], d['yaw'], interruptible=False,
+                       timeout=self.p['dock_timeout'], check=self.off_dock, retry=True, turn=True)
+        if kind != 'dock':
+            return row
         self.wait(self.p['rest'])
         self.schedule_call()
         return row
@@ -754,6 +789,14 @@ class TaskRunner(Node):
                 else:
                     self.patrol_job(self.rng.choice(self.tour_goals))
             done_once = True
+        # Tight spots come after the run's last return, from the dock, so a robot that cannot
+        # get back out leaves the patrol and dock results untouched.
+        if (self.p['tight'] and self.home.tight and self.home.dock and self.p['task'] == 'patrol'
+                and self.p['returns'] and self.n_returns >= self.p['returns']):
+            for g in self.home.tight:
+                self.job('tight', g['room'], g['x'], g['y'], self.facing(g['x'], g['y']), interruptible=False,
+                         timeout=self.p['tight_timeout'], check=self.stopped_short, retry=True)
+                self.return_to_dock('tight_return')
         self.get_logger().info(f'Done: {self.n} events logged to {self.csv_path}')
 
     def nearest_first(self, goals):

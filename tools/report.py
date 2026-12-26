@@ -123,6 +123,13 @@ QUESTIONS = {
                                'gave up. stopped_short: it reported arrival but was too far from the goal',
         },
     },
+    'Q1 · Tight spots': {
+        'about': 'Goals behind a gap that leaves the robot less than 6 cm a side, measured on the scan. '
+                 'They are left out of the patrol and tried once per run after its last dock call, from the '
+                 'dock, each with 120 s, then the robot drives back. They show where a furniture layout '
+                 'keeps the robot out, without spoiling the patrol and dock results. Nudges: times it crept '
+                 'clear of something at its edge. stuck: it stood still for 60 s and gave up.',
+    },
     'Q3, Q4': {'question': 'Does the robot come up on the resident from behind, or face to face?'},
     'Q9': {'question': 'Does access depend on where the resident is?'},
 }
@@ -273,7 +280,7 @@ def med(xs):
     return round(statistics.median(xs), 2) if xs else ''
 
 
-def tables(runs):
+def tables(runs, homes_dir=None):
     t = {}
     rows = []
     for home in sorted({r['home'] for r in runs}):
@@ -311,6 +318,33 @@ def tables(runs):
                              ', '.join(f'{k} ×{v}' for k, v in why.items()) or '—'])
     t['Q1 · Patrol goals by room'] = (['Home', 'Room', 'Mode', 'Goals', 'Reached', 'Failed',
                                        'Interrupted by dock call', 'Failure reasons'], rows)
+
+    gaps = {}
+    for home in {r['home'] for r in runs}:
+        ann = os.path.join(homes_dir or '', home, 'annotations.yaml')
+        if homes_dir and os.path.isfile(ann):
+            for g in yaml.safe_load(open(ann)).get('tight_spots') or []:
+                gaps[(home, round(g['x'], 2), round(g['y'], 2))] = g['gap']
+    tries = defaultdict(list)
+    for r in runs:
+        es = r['events']
+        for i, e in enumerate(es):
+            if e['kind'] == 'tight':
+                back = next((b for b in es[i + 1:] if b['kind'] == 'tight_return'), None)
+                tries[(r['home'], e['target'], float(e['goal_x']), float(e['goal_y']), r['mode'])].append((e, back))
+    rows = []
+    for (home, room, x, y, mode), ts in sorted(tries.items()):
+        ok = [e for e, _ in ts if e['result'] == 'success']
+        why = Counter(e['reason'] for e, _ in ts if e['result'] == 'fail')
+        rows.append([home, room, f'({x:.2f}, {y:.2f})', gaps.get((home, round(x, 2), round(y, 2)), '—'), mode,
+                     len(ts), len(ok), med([float(e['duration_s']) for e in ok]),
+                     sum(int(e['unstuck'] or 0) for e, _ in ts),
+                     sum(1 for _, b in ts if b and b['result'] == 'success'),
+                     ', '.join(f'{k} ×{v}' for k, v in why.items()) or '—'])
+    t['Q1 · Tight spots'] = (['Home', 'Room', 'Goal (x, y)', 'Narrowest gap (m)', 'Mode', 'Tries', 'Reached',
+                              'Median time (s)', 'Nudges', 'Back on the dock', 'Failure reasons'], rows)
+    if not rows:
+        del t['Q1 · Tight spots']
 
     rows = []
     for home in sorted({r['home'] for r in runs}):
@@ -485,11 +519,15 @@ def write_html(t, figs, runs, out, batch, homes_dir):
         b = ''.join('<tr>' + ''.join(f'<td>{c}</td>' for c in row) + '</tr>' for row in rows)
         return f'<table><thead><tr>{h}</tr></thead><tbody>{b or "<tr><td>none</td></tr>"}</tbody></table>'
     fig_for = dict(figs)
-    sections = []
+    sections, shown = [], set()
     for name, (head, rows) in t.items():
         qid = name.split(' · ')[0]
+        if name in QUESTIONS:
+            sections.append(f'<h2>{name}</h2><p>{QUESTIONS[name]["about"]}</p>{table(head, rows)}')
+            continue
         key = next((k for k in fig_for if k.split(' · ')[0] == qid), None)
-        pic = f'<img src="{img(fig_for[key])}" alt="{name}">' if key else ''
+        pic = f'<img src="{img(fig_for[key])}" alt="{name}">' if key and qid not in shown else ''
+        shown.add(qid)
         info = QUESTIONS.get(qid, {})
         intro = ''
         if info.get('question'):
@@ -571,7 +609,7 @@ def build_paper(runs_dir, homes_dir):
             continue
         section = PAPER_SECTIONS[q]
         for resident, rs in groups.items():
-            t = {k: v for k, v in tables(rs).items() if k.split(' · ')[0] == section}
+            t = {k: v for k, v in tables(rs, homes_dir).items() if k.split(' · ')[0] == section}
             if not t:
                 print(f'{q}, resident {resident}: these runs do not measure it')
                 continue
@@ -607,7 +645,7 @@ def main():
     runs = load(a.runs, a.batch)
     if not runs:
         sys.exit(f'No runs with events.csv and run.yaml in batch {a.batch}')
-    t = tables(runs)
+    t = tables(runs, a.homes)
     write_tables(t, out)
     figs = figures(runs, a.homes, out)
     print(write_html(t, figs, runs, out, a.batch, a.homes))
