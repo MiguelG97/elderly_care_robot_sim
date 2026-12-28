@@ -51,6 +51,8 @@ edge, Nav2 counts every move as a collision
 and would never move again. When Nav2 gives up there, or the robot has not moved for
 stall_time while trying, it creeps 0.15 m straight ahead or back, whichever the map and laser
 show more room for, and tries the goal again. Each nudge is counted in the row's unstuck column.
+A creep that moved the robot less than half its length is followed, from the same place, by
+one the other way.
 
 Frozen robot: when the robot has not moved at all for FREEZE_TIME, even with nothing at its
 edge, it creeps clear as above and gives the goal up.
@@ -58,7 +60,8 @@ edge, it creeps clear as above and gives the goal up.
 Tight spots: the converter lists apart the goals behind a gap that leaves the robot under
 0.06 m a side (tight_spots in annotations.yaml); the patrol skips them. After the run's last
 return (patrol with returns > 0, tight true), the robot tries each from the dock within
-tight_timeout (kind tight) and drives back to the dock (kind tight_return).
+tight_timeout (kind tight) and drives back to the dock (kind tight_return). If it does not get
+back, the spots left are logged as skipped (reason not_docked) rather than tried from there.
 
 Docked = Nav2 succeeded AND the true pose (/ground_truth/odom, not AMCL) is within
 dock_xy_tol and dock_yaw_tol of the dock pose (0.25 m, 0.25 rad: Nav2's goal checker stops
@@ -285,6 +288,7 @@ class TaskRunner(Node):
         # teleop (key_vel) still overrides it.
         self.nudge = self.create_publisher(Twist, '/nav_vel', 1)
         self.unsticks = 0
+        self.last_creep = None
         self.n = 0
         self.next_call = None
 
@@ -517,6 +521,11 @@ class TaskRunner(Node):
             sign = 1.0 if room[1.0] >= room[-1.0] else -1.0
         elif ahead:
             sign = -1.0
+        # A creep that went nowhere was pushing into something the laser and the 5 cm map
+        # missed (a furniture box corner beside the robot), so the next one from there backs off.
+        last = self.last_creep
+        if last and est and not last[3] and math.hypot(est[0] - last[1], est[1] - last[2]) < UNSTICK_DIST:
+            sign = -last[0]
         cmd = Twist()
         cmd.linear.x = sign * UNSTICK_SPEED
         end = self.now() + UNSTICK_DIST / UNSTICK_SPEED
@@ -525,6 +534,10 @@ class TaskRunner(Node):
             self.wait(0.1)
         self.nudge.publish(Twist())
         self.wait(0.5)
+        after = self.estimate()
+        if est:
+            moved = bool(after) and math.hypot(after[0] - est[0], after[1] - est[1]) >= UNSTICK_DIST / 2
+            self.last_creep = (sign, est[0], est[1], moved)
 
     def turn_to(self, yaw, timeout):
         """Turn on the spot to yaw, as Nav2 estimates the heading. Returns '' or a failure reason."""
@@ -793,10 +806,18 @@ class TaskRunner(Node):
         # get back out leaves the patrol and dock results untouched.
         if (self.p['tight'] and self.home.tight and self.home.dock and self.p['task'] == 'patrol'
                 and self.p['returns'] and self.n_returns >= self.p['returns']):
-            for g in self.home.tight:
+            for i, g in enumerate(self.home.tight):
                 self.job('tight', g['room'], g['x'], g['y'], self.facing(g['x'], g['y']), interruptible=False,
                          timeout=self.p['tight_timeout'], check=self.stopped_short, retry=True)
-                self.return_to_dock('tight_return')
+                if self.return_to_dock('tight_return')['result'] != 'success':
+                    # Every try must start from the dock, or a robot stuck on the way out of one
+                    # spot would log the rest as failures from where it stands.
+                    for h in self.home.tight[i + 1:]:
+                        self.log({'kind': 'tight', 'target': h['room'], 'goal_x': round(h['x'], 3),
+                                  'goal_y': round(h['y'], 3), 'goal_yaw': '', 't_start': round(self.now(), 2),
+                                  't_end': round(self.now(), 2), 'duration_s': 0.0, 'result': 'skipped',
+                                  'reason': 'not_docked', **self.where()})
+                    break
         self.get_logger().info(f'Done: {self.n} events logged to {self.csv_path}')
 
     def nearest_first(self, goals):

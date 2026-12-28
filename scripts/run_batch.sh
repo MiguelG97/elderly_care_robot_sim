@@ -172,7 +172,7 @@ except OSError:
     rows = []
 dock = [r for r in rows if r['kind'] == 'dock']
 patrol = [r for r in rows if r['kind'] in ('patrol', 'room') and r['result'] != 'interrupted']
-tight = [r for r in rows if r['kind'] == 'tight']
+tight = [r for r in rows if r['kind'] == 'tight' and r['result'] != 'skipped']
 ok = lambda rs: sum(r['result'] == 'success' for r in rs)
 print(ok(dock), len(dock), ok(patrol), len(patrol), ok(tight), len(tight), sep='\t')
 EOF

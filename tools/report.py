@@ -325,24 +325,29 @@ def tables(runs, homes_dir=None):
         if homes_dir and os.path.isfile(ann):
             for g in yaml.safe_load(open(ann)).get('tight_spots') or []:
                 gaps[(home, round(g['x'], 2), round(g['y'], 2))] = g['gap']
-    tries = defaultdict(list)
+    tries, skipped = defaultdict(list), Counter()
     for r in runs:
         es = r['events']
         for i, e in enumerate(es):
-            if e['kind'] == 'tight':
+            if e['kind'] == 'tight' and e['result'] == 'skipped':
+                skipped[(r['home'], e['target'], float(e['goal_x']), float(e['goal_y']), r['mode'])] += 1
+            elif e['kind'] == 'tight':
                 back = next((b for b in es[i + 1:] if b['kind'] == 'tight_return'), None)
                 tries[(r['home'], e['target'], float(e['goal_x']), float(e['goal_y']), r['mode'])].append((e, back))
     rows = []
-    for (home, room, x, y, mode), ts in sorted(tries.items()):
+    for key in sorted(set(tries) | set(skipped)):
+        home, room, x, y, mode = key
+        ts = tries[key]
         ok = [e for e, _ in ts if e['result'] == 'success']
         why = Counter(e['reason'] for e, _ in ts if e['result'] == 'fail')
         rows.append([home, room, f'({x:.2f}, {y:.2f})', gaps.get((home, round(x, 2), round(y, 2)), '—'), mode,
                      len(ts), len(ok), med([float(e['duration_s']) for e in ok]),
                      sum(int(e['unstuck'] or 0) for e, _ in ts),
-                     sum(1 for _, b in ts if b and b['result'] == 'success'),
+                     sum(1 for _, b in ts if b and b['result'] == 'success'), skipped[key],
                      ', '.join(f'{k} ×{v}' for k, v in why.items()) or '—'])
     t['Q1 · Tight spots'] = (['Home', 'Room', 'Goal (x, y)', 'Narrowest gap (m)', 'Mode', 'Tries', 'Reached',
-                              'Median time (s)', 'Nudges', 'Back on the dock', 'Failure reasons'], rows)
+                              'Median time (s)', 'Nudges', 'Back on the dock',
+                              'Not tried (robot not back on the dock)', 'Failure reasons'], rows)
     if not rows:
         del t['Q1 · Tight spots']
 
